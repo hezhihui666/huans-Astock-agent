@@ -419,11 +419,21 @@ async def _startup():
     _load_cn_trade_dates()
     _log("Trade calendar pre-loaded.")
 
-    # Pre-load stock + ETF name map
-    from api.main import _load_cn_stock_map
+    from api.main import _load_cn_stock_map, _should_load_fund_stock_map
 
-    await asyncio.to_thread(_load_cn_stock_map)
-    _log("Stock map pre-loaded on startup.")
+    async def _warm_stock_map() -> None:
+        try:
+            await asyncio.to_thread(_load_cn_stock_map, include_funds=False)
+            _log("Stock map pre-loaded (background, A-shares only).")
+        except Exception as exc:
+            _log(f"[StockMap] Background preload failed: {exc}")
+
+    if os.getenv("TA_BLOCK_STOCK_MAP_PRELOAD", "").strip().lower() in ("1", "true", "yes"):
+        await asyncio.to_thread(_load_cn_stock_map, include_funds=_should_load_fund_stock_map())
+        _log("Stock map pre-loaded on startup.")
+    else:
+        asyncio.create_task(_warm_stock_map())
+        _log("Stock map preload started in background.")
 
     # Run the scheduler loop (blocks until cancelled)
     await _scheduler_loop()

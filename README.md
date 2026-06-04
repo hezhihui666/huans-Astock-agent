@@ -140,6 +140,13 @@ uv run python -m uvicorn api.main:app --port 8000
 
 访问 `http://localhost:8000` 即可开始 AI 投研之旅。
 
+# pip安装
+cd D:\正运动\cursorcode\StockAgent\TradingAgents-AShare
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e .
+python -m uvicorn api.main:app --port 8000
+
 ## API 集成
 
 系统提供标准 REST API，方便集成到自定义脚本、交易机器人或第三方看板：

@@ -11,7 +11,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from threading import Lock
+from threading import Event, Lock
 from fastapi import Body
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from uuid import uuid4
@@ -251,14 +251,34 @@ async def lifespan(app: FastAPI):
         _log("=" * 70)
 
     _report_version_stats()
-    # Pre-load trade calendar (uses mini_racer/V8 which is not thread-safe)
     from tradingagents.dataflows.trade_calendar import _load_cn_trade_dates
     _load_cn_trade_dates()
     _log("Trade calendar pre-loaded.")
-    # Pre-load stock + ETF name map
-    await asyncio.to_thread(_load_cn_stock_map)
-    _log("Stock map pre-loaded on startup.")
+
+    _cn_stock_map_cancel.clear()
+    stock_map_bg_task: Optional[asyncio.Task[None]] = None
+
+    async def _warm_stock_map() -> None:
+        try:
+            await asyncio.to_thread(_load_cn_stock_map, include_funds=False)
+            _log("Stock map pre-loaded (background, A-shares only).")
+        except Exception as exc:
+            _log(f"[StockMap] Background preload failed: {exc}")
+
+    if os.getenv("TA_BLOCK_STOCK_MAP_PRELOAD", "").strip().lower() in ("1", "true", "yes"):
+        await asyncio.to_thread(_load_cn_stock_map, include_funds=_should_load_fund_stock_map())
+        _log("Stock map pre-loaded on startup.")
+    else:
+        stock_map_bg_task = asyncio.create_task(_warm_stock_map())
+        _log("Stock map preload started in background (API ready immediately).")
     yield
+    _cn_stock_map_cancel.set()
+    if stock_map_bg_task is not None:
+        stock_map_bg_task.cancel()
+        try:
+            await stock_map_bg_task
+        except asyncio.CancelledError:
+            pass
     _log("Shutting down: Cleaning up resources...")
     _executor.shutdown(wait=True)
     if new_default_executor is not None:
@@ -328,6 +348,12 @@ _background_tasks: set = set()
 _cn_stock_map: Optional[Dict[str, str]] = None  # name -> "XXXXXX.SH/SZ"
 _cn_stock_reverse_map: Optional[Dict[str, str]] = None  # code -> name
 _cn_stock_map_lock = Lock()
+_cn_stock_map_cancel = Event()
+
+
+def _should_load_fund_stock_map() -> bool:
+    """ETF/fund list is a large East Money download; off by default (unstable on many networks)."""
+    return os.getenv("TA_LOAD_FUND_STOCK_MAP", "").strip().lower() in ("1", "true", "yes")
 
 
 def _utcnow_iso() -> str:
@@ -369,14 +395,56 @@ _cn_stock_map_loaded_at: float = 0  # timestamp of last load
 _STOCK_MAP_TTL = 7 * 86400  # 7 days
 
 
-def _load_cn_stock_map() -> Dict[str, str]:
-    """Lazy-load and cache A-share stock + ETF/fund name→code mapping (7-day TTL).
+def _merge_cn_fund_map(result: Dict[str, str], stock_count: int) -> int:
+    """Append ETF/fund names; may take minutes and fail on unstable networks."""
+    import time as _time
 
-    Uses akshare stock_info_a_code_name (static list, no anti-crawl) for A-shares,
-    plus fund_name_em for ETFs/funds.
+    import akshare as ak
+
+    fund_df = None
+    for attempt in range(3):
+        if _cn_stock_map_cancel.is_set():
+            _log("[StockMap] ETF/fund load cancelled.")
+            return 0
+        try:
+            fund_df = ak.fund_name_em()
+            break
+        except Exception as fe:
+            if _cn_stock_map_cancel.is_set():
+                return 0
+            if attempt < 2:
+                logger.warning("[StockMap] ETF/fund load retry %s/3: %s", attempt + 1, fe)
+                for _ in range(2 * (attempt + 1)):
+                    if _cn_stock_map_cancel.is_set():
+                        _log("[StockMap] ETF/fund load cancelled.")
+                        return 0
+                    _time.sleep(1)
+            else:
+                _log(f"[StockMap] ETF/fund load skipped: {fe}")
+    if fund_df is None:
+        return 0
+    existing_codes = set(result.values())
+    for _, row in fund_df.iterrows():
+        code = str(row.get("基金代码", "")).strip()
+        name = str(row.get("基金简称", "")).strip()
+        if name and code and len(code) == 6 and code.isdigit():
+            normalized = _normalize_symbol(code)
+            if normalized not in existing_codes:
+                result[name] = normalized
+                existing_codes.add(normalized)
+    return len(result) - stock_count
+
+
+def _load_cn_stock_map(*, include_funds: Optional[bool] = None) -> Dict[str, str]:
+    """Lazy-load and cache A-share name→code mapping (7-day TTL).
+
+    A-shares use akshare stock_info_a_code_name. ETF/fund names are optional
+    (large East Money download); enable with TA_LOAD_FUND_STOCK_MAP=1.
     """
     global _cn_stock_map, _cn_stock_reverse_map, _cn_stock_map_loaded_at
     import time as _time
+
+    load_funds = _should_load_fund_stock_map() if include_funds is None else include_funds
     now = _time.time()
     if _cn_stock_map is not None and (now - _cn_stock_map_loaded_at) > _STOCK_MAP_TTL:
         _cn_stock_map = None  # expire cache
@@ -389,7 +457,10 @@ def _load_cn_stock_map() -> Dict[str, str]:
         result: Dict[str, str] = {}
         try:
             import akshare as ak
-            # A-share stocks (static list, no anti-crawl issue)
+
+            if _cn_stock_map_cancel.is_set():
+                return _cn_stock_map or {}
+
             df = ak.stock_info_a_code_name()
             for _, row in df.iterrows():
                 name = str(row.get("name", "")).strip()
@@ -397,22 +468,7 @@ def _load_cn_stock_map() -> Dict[str, str]:
                 if name and code:
                     result[name] = _normalize_symbol(code)
             stock_count = len(result)
-            # ETF / funds
-            fund_count = 0
-            try:
-                fund_df = ak.fund_name_em()
-                existing_codes = set(result.values())
-                for _, row in fund_df.iterrows():
-                    code = str(row.get("基金代码", "")).strip()
-                    name = str(row.get("基金简称", "")).strip()
-                    if name and code and len(code) == 6 and code.isdigit():
-                        normalized = _normalize_symbol(code)
-                        if normalized not in existing_codes:
-                            result[name] = normalized
-                            existing_codes.add(normalized)
-                fund_count = len(result) - stock_count
-            except Exception as fe:
-                _log(f"[StockMap] ETF/fund load skipped: {fe}")
+            fund_count = _merge_cn_fund_map(result, stock_count) if load_funds else 0
             _cn_stock_map = result
             _cn_stock_reverse_map = {code: name for name, code in result.items()}
             _cn_stock_map_loaded_at = now
